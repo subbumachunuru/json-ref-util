@@ -37,7 +37,7 @@ err = jsonrefutil.GenerateDereferencedJson("config/main.json", jsonrefutil.WithO
 
 | Directive | Value | Effect |
 | --- | --- | --- |
-| `$ref` | `{"path": "file.json", "key": "name"}` | Merges in the referenced file, or only its top-level `key` if given. `path` is relative to the file containing the reference. |
+| `$ref` | `"file.json#/path/to/value"` | Inserts the referenced value. See [References](#references) for all forms. |
 | `$override` | object | Replaces values of keys that exist. Keys that do not exist are ignored. |
 | `$add` | object | Adds keys that do not exist. Existing keys are left unchanged. |
 | `$delete` | list of keys, or an object of nested lists | Removes keys. |
@@ -57,7 +57,7 @@ and `main.json`:
 ```json
 {
     "server": {
-        "$ref": {"path": "base.json", "key": "server"},
+        "$ref": "base.json#/server",
         "$override": {"host": "example.com"},
         "$add": {"timeout": 30},
         "$delete": ["debug"]
@@ -73,11 +73,38 @@ the result is:
 }
 ```
 
+## References
+
+| Form | Refers to |
+| --- | --- |
+| `"$ref": "file.json"` | The whole file |
+| `"$ref": "file.json#/server/ports/0"` | A nested value, here the first element of `ports` in `server` |
+| `"$ref": "#/defaults"` | A value in the same file |
+| `"$ref": {"path": "file.json"}` | The whole file |
+| `"$ref": {"path": "file.json", "key": "server"}` | A top-level key of the file |
+
+File paths are relative to the file containing the reference. The part after `#` is a [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901): write `~1` for a `/` and `~0` for a `~` inside a key. In the string forms, special characters such as spaces, `#` and `%` must be percent-encoded, for example `my%20file.json`.
+
+The referenced value can be of any type:
+
+```json
+{
+    "defaults": {"timeout": 30, "retries": 3},
+    "ports": {"$ref": "base.json#/ports"},
+    "api": {
+        "$ref": "#/defaults",
+        "$override": {"timeout": 60}
+    }
+}
+```
+
 Good to know:
 
-- The referenced value must be a JSON object, and so must the top level of every file.
+- Other keys and directives next to `$ref` are only allowed if the referenced value is an object.
 - If a key is present both next to `$ref` and in the referenced value, the referenced value wins. Use `$override` to change it.
-- Cyclic references between files are reported as an error.
+- The pointer is looked up in the file as written, before the directives in that file are applied. The value it finds is then resolved. A pointer can therefore not reach a key that only exists through another `$ref` or `$add`.
+- References that lead back to themselves are reported as an error.
+- Only local files can be referenced, not URLs.
 
 # Contributions:
 

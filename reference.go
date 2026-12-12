@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 )
 
 type OutputDirectoryData struct {
@@ -28,12 +29,12 @@ func WithOutputDirectoryPath(outputDirectoryPath string) OutputDirectoryDataOpti
 // FetchDereferencedJson reads the JSON file at filePath, resolves its $ref, $override,
 // $add and $delete directives and returns the resulting JSON.
 func FetchDereferencedJson(filePath string) ([]byte, error) {
-	jsonMap, err := dereferenceFile(filePath)
+	resolvedJson, err := dereferenceFile(filePath)
 	if err != nil {
 		return nil, err
 	}
 
-	return json.Marshal(jsonMap)
+	return json.Marshal(resolvedJson)
 }
 
 // GenerateDereferencedJson resolves the JSON file at filePath like FetchDereferencedJson
@@ -49,7 +50,7 @@ func GenerateDereferencedJson(filePath string, options ...OutputDirectoryDataOpt
 		option(outputDirectoryData)
 	}
 
-	jsonMap, err := dereferenceFile(filePath)
+	resolvedJson, err := dereferenceFile(filePath)
 	if err != nil {
 		return err
 	}
@@ -61,25 +62,23 @@ func GenerateDereferencedJson(filePath string, options ...OutputDirectoryDataOpt
 		outputDirectoryPath = filepath.Dir(filePath)
 	}
 
-	return generateUpdatedJson(filepath.Base(filePath), outputDirectoryPath, jsonMap)
+	return generateUpdatedJson(filepath.Base(filePath), outputDirectoryPath, resolvedJson)
 }
 
 // dereferenceFile parses the JSON file at filePath and resolves all of its references
-func dereferenceFile(filePath string) (map[string]interface{}, error) {
-	jsonMap := make(map[string]interface{})
+func dereferenceFile(filePath string) (interface{}, error) {
+	filePath = filepath.Clean(filePath)
+	r := resolver{documents: make(map[string]interface{})}
 
-	if err := parseJsonFile(filePath, &jsonMap); err != nil {
+	document, err := r.load(filePath)
+	if err != nil {
 		return nil, err
 	}
 
-	if err := resolveReferences(jsonMap, filepath.Dir(filePath), []string{filepath.Clean(filePath)}); err != nil {
-		return nil, err
-	}
-
-	return jsonMap, nil
+	return r.resolve(document, filePath, []string{filePath})
 }
 
-func parseJsonFile(filePath string, jsonMap interface{}) error {
+func parseJsonFile(filePath string, document interface{}) error {
 	fileContent, err := os.ReadFile(filePath)
 	if err != nil {
 		return err
@@ -89,7 +88,7 @@ func parseJsonFile(filePath string, jsonMap interface{}) error {
 	// Keep numbers as written, decoding them to float64 corrupts large integers
 	decoder.UseNumber()
 
-	if err := decoder.Decode(jsonMap); err != nil {
+	if err := decoder.Decode(document); err != nil {
 		return fmt.Errorf("error parsing json file %s: %w", filePath, err)
 	}
 
@@ -101,100 +100,124 @@ func parseJsonFile(filePath string, jsonMap interface{}) error {
 	return nil
 }
 
-// resolveNestedReferences resolves references in value if it is an object or an array
-func resolveNestedReferences(value interface{}, basePath string, referencedFiles []string) error {
-	switch typedValue := value.(type) {
-	case map[string]interface{}:
-		return resolveReferences(typedValue, basePath, referencedFiles)
-	case []interface{}:
-		for _, element := range typedValue {
-			if err := resolveNestedReferences(element, basePath, referencedFiles); err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
+// resolver resolves the references of one JSON file and the files it refers to
+type resolver struct {
+	// documents holds the parsed files by path. They are never modified, so that a file
+	// can be referenced several times and references always see it as written.
+	documents map[string]interface{}
 }
 
-// resolveReferences function resolves references to other JSON files.
-// referencedFiles is the chain of files leading to data, used to detect cycles.
-func resolveReferences(data interface{}, basePath string, referencedFiles []string) error {
-	dataMap, ok := data.(map[string]interface{})
-	if !ok {
-		return fmt.Errorf("invalid json data, jsonData = %v", data)
+// load returns the parsed content of the file at filePath, reading it on first use
+func (r resolver) load(filePath string) (interface{}, error) {
+	if document, ok := r.documents[filePath]; ok {
+		return document, nil
 	}
+
+	var document interface{}
+	if err := parseJsonFile(filePath, &document); err != nil {
+		return nil, err
+	}
+	r.documents[filePath] = document
+
+	return document, nil
+}
+
+// resolve returns a copy of value, which is part of the file at filePath, with all directives
+// applied. refChain lists the references leading to value and is used to detect cycles.
+func (r resolver) resolve(value interface{}, filePath string, refChain []string) (interface{}, error) {
+	switch typedValue := value.(type) {
+	case map[string]interface{}:
+		return r.resolveObject(typedValue, filePath, refChain)
+	case []interface{}:
+		resolvedArray := make([]interface{}, len(typedValue))
+		for i, element := range typedValue {
+			resolvedElement, err := r.resolve(element, filePath, refChain)
+			if err != nil {
+				return nil, err
+			}
+			resolvedArray[i] = resolvedElement
+		}
+		return resolvedArray, nil
+	}
+
+	return value, nil
+}
+
+// resolveReference returns the resolved value that the $ref value refData points to
+func (r resolver) resolveReference(refData interface{}, filePath string, refChain []string) (interface{}, error) {
+	target, err := parseRef(refData)
+	if err != nil {
+		return nil, err
+	}
+
+	refFilePath := filePath
+	if target.path != "" {
+		refFilePath = filepath.Join(filepath.Dir(filePath), target.path)
+	}
+
+	location := refFilePath
+	if len(target.tokens) > 0 {
+		location += "#" + formatPointer(target.tokens)
+	}
+	if slices.Contains(refChain, location) {
+		return nil, fmt.Errorf("cyclic reference detected, %s -> %s", strings.Join(refChain, " -> "), location)
+	}
+
+	document, err := r.load(refFilePath)
+	if err != nil {
+		return nil, err
+	}
+
+	referencedValue, found := lookup(document, target.tokens)
+	if !found {
+		return nil, fmt.Errorf("invalid referencing, %s not found in file %s", formatPointer(target.tokens), refFilePath)
+	}
+
+	return r.resolve(referencedValue, refFilePath, append(slices.Clone(refChain), location))
+}
+
+func (r resolver) resolveObject(data map[string]interface{}, filePath string, refChain []string) (interface{}, error) {
+	dataMap := make(map[string]interface{}, len(data))
 
 	// Check for references
-	if refData, exists := dataMap["$ref"]; exists {
-		refValue, ok := refData.(map[string]interface{})
+	if refData, exists := data["$ref"]; exists {
+		referencedValue, err := r.resolveReference(refData, filePath, refChain)
+		if err != nil {
+			return nil, err
+		}
+
+		referencedMap, ok := referencedValue.(map[string]interface{})
 		if !ok {
-			return fmt.Errorf("invalid reference data, refData = %v", refData)
-		}
-
-		// File and key reference
-		refPath, pathExists := refValue["path"].(string)
-
-		if !pathExists {
-			return fmt.Errorf("$ref must have 'path' value, refvalue = %v", refValue)
-		}
-
-		refKeyData, keyExists := refValue["key"]
-		refKey, ok := refKeyData.(string)
-		if keyExists && !ok {
-			return fmt.Errorf("$ref 'key' must be a string, refvalue = %v", refValue)
-		}
-
-		refFilePath := filepath.Join(basePath, refPath)
-		if slices.Contains(referencedFiles, refFilePath) {
-			return fmt.Errorf("cyclic reference detected, referencedFiles = %v, duplicateFilePath = %s", referencedFiles, refFilePath)
-		}
-
-		refFileData := make(map[string]interface{})
-		var referencedValue interface{}
-
-		if err := parseJsonFile(refFilePath, &refFileData); err != nil {
-			return err
-		}
-
-		if keyExists {
-			var found bool
-			// Extract the specific key from the referenced file
-			referencedValue, found = refFileData[refKey]
-			if !found {
-				return fmt.Errorf("invalid referencing, referenced key %s not found in file %s", refKey, refPath)
+			if len(data) > 1 {
+				return nil, fmt.Errorf("invalid keys next to $ref %v, they require the referenced value to be an object", refData)
 			}
-		} else {
-			referencedValue = refFileData
+			return referencedValue, nil
 		}
-
-		// Recursively resolve references in the referenced file. The file is only added to the
-		// chain for the referenced value, other keys in the main data may reference it again.
-		refChain := append(slices.Clone(referencedFiles), refFilePath)
-		if err := resolveReferences(referencedValue, filepath.Dir(refFilePath), refChain); err != nil {
-			return err
-		}
-
-		// Replace the $ref with the referenced value
-		delete(dataMap, "$ref")
-		referencedData, ok := referencedValue.(map[string]interface{})
-		if !ok {
-			return fmt.Errorf("json format of referenced value is invalid, referencedValue = %v", referencedValue)
-		}
-
-		for key, value := range referencedData {
-			dataMap[key] = value
-		}
+		dataMap = referencedMap
 	}
 
-	// Process other keys in the main data
-	for _, value := range dataMap {
-		// Recursively resolve references in nested maps and arrays
-		if err := resolveNestedReferences(value, basePath, referencedFiles); err != nil {
-			return err
+	// Process other keys in the main data, keys of the referenced value take precedence
+	for key, value := range data {
+		if _, exists := dataMap[key]; exists || key == "$ref" {
+			continue
 		}
+
+		resolvedValue, err := r.resolve(value, filePath, refChain)
+		if err != nil {
+			return nil, err
+		}
+		dataMap[key] = resolvedValue
 	}
 
+	if err := applyModifications(dataMap); err != nil {
+		return nil, err
+	}
+
+	return dataMap, nil
+}
+
+// applyModifications applies and removes the $override, $add and $delete keys of dataMap
+func applyModifications(dataMap map[string]interface{}) error {
 	// Check for overrides
 	if overrideData, exists := dataMap["$override"]; exists {
 		if err := override(dataMap, overrideData); err != nil {
