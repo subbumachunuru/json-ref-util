@@ -1,5 +1,7 @@
 # json-ref-util
 
+[![Test](https://github.com/subbumachunuru/json-ref-util/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/subbumachunuru/json-ref-util/actions/workflows/test.yml)
+
 JSON Ref Util is a versatile toolkit designed to simplify JSON referencing, manipulation, and modification tasks within your projects. Whether you need to reference data from other JSON files, add new keys to existing JSON structures, delete specific keys, or override values from referenced JSON, this utility provides a seamless solution.
 
 # Key Features:
@@ -31,6 +33,9 @@ err = jsonrefutil.GenerateDereferencedJson("config/main.json")
 
 // Write the resolved JSON to build/output_main.json
 err = jsonrefutil.GenerateDereferencedJson("config/main.json", jsonrefutil.WithOutputDirectoryPath("build"))
+
+// Report input that would otherwise be ignored, works with both functions
+data, err = jsonrefutil.FetchDereferencedJson("config/main.json", jsonrefutil.WithStrictMode())
 ```
 
 # Syntax:
@@ -105,6 +110,22 @@ Good to know:
 - The pointer is looked up in the file as written, before the directives in that file are applied. The value it finds is then resolved. A pointer can therefore not reach a key that only exists through another `$ref` or `$add`.
 - References that lead back to themselves are reported as an error.
 - Only local files can be referenced, not URLs.
+
+## Strict mode
+
+By default, input that has no effect is ignored, so a misspelled key goes unnoticed. With `WithStrictMode()` the following are errors, in the main file and in all referenced values:
+
+- `$override` of a key that does not exist
+- `$add` of a key that already exists
+- `$delete` of a key that does not exist, or in a value that is not an object
+- A key next to `$ref` that is replaced by the referenced value
+- A key other than `path` and `key` in the object form of `$ref`
+
+For example, `"$override": {"server": {"hots": "example.com"}}` fails with:
+
+```
+input without effect in file config/main.json: $override of /server/hots which does not exist
+```
 
 # Contributions:
 
