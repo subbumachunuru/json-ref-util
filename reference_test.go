@@ -165,6 +165,114 @@ func TestFetchDereferencedJson(t *testing.T) {
 			},
 			want: `{"x": 1, "b": {"y": 2}}`,
 		},
+		{
+			name: "string reference to a whole file",
+			files: map[string]string{
+				"main.json":  `{"a": {"$ref": "other.json"}, "b": {"$ref": "other.json#"}}`,
+				"other.json": `{"x": 1}`,
+			},
+			want: `{"a": {"x": 1}, "b": {"x": 1}}`,
+		},
+		{
+			name: "string reference to a nested value",
+			files: map[string]string{
+				"main.json":  `{"a": {"$ref": "other.json#/s/list/1"}}`,
+				"other.json": `{"s": {"list": [0, {"x": 1}]}}`,
+			},
+			want: `{"a": {"x": 1}}`,
+		},
+		{
+			name: "string reference with directives",
+			files: map[string]string{
+				"main.json":  `{"$ref": "other.json#/s/http", "$override": {"host": "b"}, "$add": {"tls": true}, "$delete": ["port"]}`,
+				"other.json": `{"s": {"http": {"host": "a", "port": 1}}}`,
+			},
+			want: `{"host": "b", "tls": true}`,
+		},
+		{
+			name: "string reference with escaped characters",
+			files: map[string]string{
+				"main.json":    `[{"$ref": "my%20file.json#/a~1b"}, {"$ref": "my%20file.json#/m~0n"}, {"$ref": "my%20file.json#/c%20d"}, {"$ref": "my%20file.json#/~01"}]`,
+				"my file.json": `{"a/b": 1, "m~n": 2, "c d": 3, "~1": 4}`,
+			},
+			want: `[1, 2, 3, 4]`,
+		},
+		{
+			name: "object reference key is not a pointer",
+			files: map[string]string{
+				"main.json":  `{"$ref": {"path": "other.json", "key": "/a/b"}}`,
+				"other.json": `{"/a/b": {"x": 1}, "a": {"b": {"x": 2}}}`,
+			},
+			want: `{"x": 1}`,
+		},
+		{
+			name: "references to values that are not objects",
+			files: map[string]string{
+				"main.json":  `{"list": {"$ref": "other.json#/list"}, "s": {"$ref": {"path": "other.json", "key": "s"}}, "n": {"$ref": "other.json#/n"}, "t": {"$ref": "other.json#/t"}, "z": {"$ref": "other.json#/z"}}`,
+				"other.json": `{"list": [1, {"$ref": "#/o"}], "o": {"x": 1}, "s": "text", "n": 5, "t": true, "z": null}`,
+			},
+			want: `{"list": [1, {"x": 1}], "s": "text", "n": 5, "t": true, "z": null}`,
+		},
+		{
+			name: "files with a top-level array",
+			files: map[string]string{
+				"main.json": `[{"$ref": "list.json#/0"}, {"$ref": "list.json#/1"}]`,
+				"list.json": `[{"x": 1}, [1, 2]]`,
+			},
+			want: `[{"x": 1}, [1, 2]]`,
+		},
+		{
+			name: "override and add with referenced values",
+			files: map[string]string{
+				"main.json":  `{"$ref": "other.json#/o", "$override": {"a": {"$ref": "other.json#/list"}}, "$add": {"b": {"$ref": "other.json#/s"}}}`,
+				"other.json": `{"o": {"a": 0}, "list": [1, 2], "s": "text"}`,
+			},
+			want: `{"a": [1, 2], "b": "text"}`,
+		},
+		{
+			name: "references within the same file",
+			files: map[string]string{
+				"main.json": `{"defaults": {"t": 1, "r": 2}, "a": {"$ref": "#/defaults"}, "b": {"$ref": "#/defaults", "$override": {"t": 5}}}`,
+			},
+			want: `{"defaults": {"t": 1, "r": 2}, "a": {"t": 1, "r": 2}, "b": {"t": 5, "r": 2}}`,
+		},
+		{
+			name: "object reference to another key of the same file",
+			files: map[string]string{
+				"main.json": `{"a": {"x": 1}, "b": {"$ref": {"path": "main.json", "key": "a"}}}`,
+			},
+			want: `{"a": {"x": 1}, "b": {"x": 1}}`,
+		},
+		{
+			name: "chain of references within the same file",
+			files: map[string]string{
+				"main.json": `{"a": {"$ref": "#/b"}, "b": {"$ref": "#/c"}, "c": {"x": 1}}`,
+			},
+			want: `{"a": {"x": 1}, "b": {"x": 1}, "c": {"x": 1}}`,
+		},
+		{
+			name: "same-file references of a referenced file stay in that file",
+			files: map[string]string{
+				"main.json":      `{"d": "main", "a": {"$ref": "sub/other.json#/a"}}`,
+				"sub/other.json": `{"d": "other", "a": {"v": {"$ref": "#/d"}}}`,
+			},
+			want: `{"d": "main", "a": {"v": "other"}}`,
+		},
+		{
+			name: "files referencing different parts of each other",
+			files: map[string]string{
+				"main.json":  `{"a": {"x": 1}, "b": {"$ref": "other.json#/c"}}`,
+				"other.json": `{"c": {"$ref": "main.json#/a"}}`,
+			},
+			want: `{"a": {"x": 1}, "b": {"x": 1}}`,
+		},
+		{
+			name: "references see the file before modifications",
+			files: map[string]string{
+				"main.json": `{"a": {"x": 1}, "b": {"$ref": "#/a"}, "$override": {"a": {"x": 2}}}`,
+			},
+			want: `{"a": {"x": 2}, "b": {"x": 1}}`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -236,8 +344,8 @@ func TestFetchDereferencedJsonErrors(t *testing.T) {
 			wantErr: "cyclic reference",
 		},
 		{
-			name:    "ref is not an object",
-			files:   map[string]string{"main.json": `{"$ref": "other.json"}`},
+			name:    "ref is neither a string nor an object",
+			files:   map[string]string{"main.json": `{"$ref": 1}`},
 			wantErr: "invalid reference data",
 		},
 		{
@@ -262,12 +370,110 @@ func TestFetchDereferencedJsonErrors(t *testing.T) {
 			wantErr: "not found",
 		},
 		{
-			name: "referenced value is not an object",
+			name: "same-file cycle",
 			files: map[string]string{
-				"main.json":  `{"$ref": {"path": "other.json", "key": "a"}}`,
-				"other.json": `{"a": [1, 2]}`,
+				"main.json": `{"a": {"$ref": "#/b"}, "b": {"$ref": "#/a"}}`,
 			},
-			wantErr: "invalid",
+			wantErr: "cyclic reference",
+		},
+		{
+			name: "reference to itself",
+			files: map[string]string{
+				"main.json": `{"a": {"$ref": "#/a"}}`,
+			},
+			wantErr: "cyclic reference",
+		},
+		{
+			name: "reference to an ancestor",
+			files: map[string]string{
+				"main.json": `{"a": {"b": [{"$ref": "#/a"}]}}`,
+			},
+			wantErr: "cyclic reference",
+		},
+		{
+			name: "reference to the current file",
+			files: map[string]string{
+				"main.json": `{"a": {"$ref": "#"}}`,
+			},
+			wantErr: "cyclic reference",
+		},
+		{
+			name: "cycle between parts of two files",
+			files: map[string]string{
+				"main.json":  `{"a": {"$ref": "other.json#/b"}}`,
+				"other.json": `{"b": {"$ref": "main.json#/a"}}`,
+			},
+			wantErr: "cyclic reference",
+		},
+		{
+			name: "pointer not found",
+			files: map[string]string{
+				"main.json": `{"x": {"$ref": "#/a/c"}, "a": {"b": 1}}`,
+			},
+			wantErr: "/a/c not found in file",
+		},
+		{
+			name: "pointer through a scalar",
+			files: map[string]string{
+				"main.json": `{"x": {"$ref": "#/a/b"}, "a": 1}`,
+			},
+			wantErr: "not found",
+		},
+		{
+			name: "array index out of range",
+			files: map[string]string{
+				"main.json": `{"x": {"$ref": "#/a/2"}, "a": [0, 1]}`,
+			},
+			wantErr: "not found",
+		},
+		{
+			name: "array index with a leading zero",
+			files: map[string]string{
+				"main.json": `{"x": {"$ref": "#/a/01"}, "a": [0, 1]}`,
+			},
+			wantErr: "not found",
+		},
+		{
+			name: "negative array index",
+			files: map[string]string{
+				"main.json": `{"x": {"$ref": "#/a/-1"}, "a": [0, 1]}`,
+			},
+			wantErr: "not found",
+		},
+		{
+			name: "pointer without a leading slash",
+			files: map[string]string{
+				"main.json": `{"x": {"$ref": "#a"}, "a": 1}`,
+			},
+			wantErr: "start with '/'",
+		},
+		{
+			name: "pointer with an invalid escape",
+			files: map[string]string{
+				"main.json": `{"x": {"$ref": "#/a~2"}}`,
+			},
+			wantErr: "~0",
+		},
+		{
+			name: "invalid percent encoding",
+			files: map[string]string{
+				"main.json": `{"x": {"$ref": "a%zz.json"}}`,
+			},
+			wantErr: "invalid $ref",
+		},
+		{
+			name: "remote reference",
+			files: map[string]string{
+				"main.json": `{"x": {"$ref": "https://example.com/a.json"}}`,
+			},
+			wantErr: "only references to local files",
+		},
+		{
+			name: "directive next to a reference to an array",
+			files: map[string]string{
+				"main.json": `{"x": {"$ref": "#/a", "$add": {"b": 1}}, "a": [1]}`,
+			},
+			wantErr: "next to $ref",
 		},
 		{
 			name:    "delete list with a non-string key",
