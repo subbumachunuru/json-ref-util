@@ -544,3 +544,153 @@ func TestGenerateDereferencedJson(t *testing.T) {
 		assertJSONEqual(t, got, `{"a": 1}`)
 	})
 }
+
+func TestStrictMode(t *testing.T) {
+	const other = `{"a": 1, "n": {"x": 1, "y": 2}, "list": [1]}`
+
+	// wantErrs is empty if the input is valid in strict mode
+	tests := []struct {
+		name     string
+		main     string
+		want     string
+		wantErrs []string
+	}{
+		{
+			name: "directives that all have an effect",
+			main: `{
+				"$ref": "other.json",
+				"extra": true,
+				"$override": {"a": 2, "n": {"x": 3}},
+				"$add": {"b": 1, "n": {"z": 4}},
+				"$delete": {"n": ["y"]}
+			}`,
+			want: `{"a": 2, "b": 1, "n": {"x": 3, "z": 4}, "list": [1], "extra": true}`,
+		},
+		{
+			name: "delete of an added key",
+			main: `{"$ref": "other.json#/n", "$add": {"z": 1}, "$delete": ["z", "x"]}`,
+			want: `{"y": 2}`,
+		},
+		{
+			name:     "override of a missing key",
+			main:     `{"$ref": "other.json", "$override": {"b": 2}}`,
+			want:     `{"a": 1, "n": {"x": 1, "y": 2}, "list": [1]}`,
+			wantErrs: []string{"main.json", "$override of /b which does not exist"},
+		},
+		{
+			name:     "override of a missing nested key",
+			main:     `{"$ref": "other.json", "$override": {"n": {"z": 2}}}`,
+			want:     `{"a": 1, "n": {"x": 1, "y": 2}, "list": [1]}`,
+			wantErrs: []string{"$override of /n/z which does not exist"},
+		},
+		{
+			name:     "add of an existing key",
+			main:     `{"$ref": "other.json", "$add": {"n": {"x": 5}}}`,
+			want:     `{"a": 1, "n": {"x": 1, "y": 2}, "list": [1]}`,
+			wantErrs: []string{"$add of /n/x which already exists"},
+		},
+		{
+			name:     "delete of a missing key",
+			main:     `{"$ref": "other.json", "$delete": ["b"]}`,
+			want:     `{"a": 1, "n": {"x": 1, "y": 2}, "list": [1]}`,
+			wantErrs: []string{"$delete of /b which does not exist"},
+		},
+		{
+			name:     "delete of a missing nested key",
+			main:     `{"$ref": "other.json", "$delete": {"n": ["z"]}}`,
+			want:     `{"a": 1, "n": {"x": 1, "y": 2}, "list": [1]}`,
+			wantErrs: []string{"$delete of /n/z which does not exist"},
+		},
+		{
+			name:     "delete inside a value that is not an object",
+			main:     `{"$ref": "other.json", "$delete": {"list": ["x"]}}`,
+			want:     `{"a": 1, "n": {"x": 1, "y": 2}, "list": [1]}`,
+			wantErrs: []string{"$delete in /list which is not an existing object"},
+		},
+		{
+			name:     "delete with an unusable value",
+			main:     `{"$ref": "other.json", "$delete": {"n": "x"}}`,
+			want:     `{"a": 1, "n": {"x": 1, "y": 2}, "list": [1]}`,
+			wantErrs: []string{"$delete value for /n is neither a list nor an object"},
+		},
+		{
+			name:     "key replaced by the referenced value",
+			main:     `{"$ref": "other.json#/n", "x": 5}`,
+			want:     `{"x": 1, "y": 2}`,
+			wantErrs: []string{"/x next to $ref is replaced"},
+		},
+		{
+			name:     "unknown key in a reference",
+			main:     `{"$ref": {"path": "other.json", "kye": "n"}}`,
+			want:     `{"a": 1, "n": {"x": 1, "y": 2}, "list": [1]}`,
+			wantErrs: []string{"unknown key in $ref"},
+		},
+		{
+			name:     "unknown key in a reference to an array",
+			main:     `{"l": {"$ref": {"path": "other.json", "key": "list", "kye": "n"}}}`,
+			want:     `{"l": [1]}`,
+			wantErrs: []string{"unknown key in $ref"},
+		},
+		{
+			name:     "all problems of an object are reported in a stable order",
+			main:     `{"$ref": "other.json#/n", "$override": {"c": 1, "b": 1}, "$add": {"x": 1}, "$delete": ["d"]}`,
+			want:     `{"x": 1, "y": 2}`,
+			wantErrs: []string{"$add of /x which already exists; $delete of /d which does not exist; $override of /b which does not exist; $override of /c which does not exist"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := writeFiles(t, map[string]string{"main.json": tt.main, "other.json": other})
+			path := filepath.Join(dir, "main.json")
+
+			got, err := FetchDereferencedJson(path)
+			if err != nil {
+				t.Fatalf("without strict mode: %v", err)
+			}
+			assertJSONEqual(t, got, tt.want)
+
+			got, err = FetchDereferencedJson(path, WithStrictMode())
+			if len(tt.wantErrs) == 0 {
+				if err != nil {
+					t.Fatalf("with strict mode: %v", err)
+				}
+				assertJSONEqual(t, got, tt.want)
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected an error in strict mode, got %s", got)
+			}
+			for _, want := range tt.wantErrs {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestStrictModeNamesTheReferencedFile(t *testing.T) {
+	dir := writeFiles(t, map[string]string{
+		"main.json":  `{"a": {"$ref": "other.json"}}`,
+		"other.json": `{"x": 1, "$delete": ["y"]}`,
+	})
+
+	_, err := FetchDereferencedJson(filepath.Join(dir, "main.json"), WithStrictMode())
+	if err == nil || !strings.Contains(err.Error(), "other.json") {
+		t.Errorf("expected an error naming other.json, got %v", err)
+	}
+}
+
+func TestGenerateDereferencedJsonStrictMode(t *testing.T) {
+	dir := writeFiles(t, map[string]string{"main.json": `{"a": 1, "$override": {"b": 2}}`})
+	outputDir := filepath.Join(dir, "build")
+
+	err := GenerateDereferencedJson(filepath.Join(dir, "main.json"), WithStrictMode(), WithOutputDirectoryPath(outputDir))
+	if err == nil {
+		t.Fatal("expected an error in strict mode")
+	}
+	if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+		t.Errorf("nothing should be written on error, stat returned %v", err)
+	}
+}
