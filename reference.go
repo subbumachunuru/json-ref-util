@@ -1,8 +1,11 @@
 package jsonrefutil
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,30 +17,28 @@ type OutputDirectoryData struct {
 
 type OutputDirectoryDataOption func(field OutputDirectoryData)
 
+// WithOutputDirectoryPath sets the directory GenerateDereferencedJson writes to.
+// The directory is created if it does not exist.
 func WithOutputDirectoryPath(outputDirectoryPath string) OutputDirectoryDataOption {
 	return func(r OutputDirectoryData) {
 		*r.outputDirectoryPath = outputDirectoryPath
 	}
 }
 
+// FetchDereferencedJson reads the JSON file at filePath, resolves its $ref, $override,
+// $add and $delete directives and returns the resulting JSON.
 func FetchDereferencedJson(filePath string) ([]byte, error) {
-
-	jsonMap := make(map[string]interface{})
-
-	if err := parseJsonFile(filePath, &jsonMap); err != nil {
-		return nil, err
-	}
-
-	referencedFiles := make([]string, 0)
-	referencedFiles = append(referencedFiles, filePath)
-
-	if err := resolveReferences(jsonMap, filepath.Dir(filePath), referencedFiles); err != nil {
+	jsonMap, err := dereferenceFile(filePath)
+	if err != nil {
 		return nil, err
 	}
 
 	return json.Marshal(jsonMap)
 }
 
+// GenerateDereferencedJson resolves the JSON file at filePath like FetchDereferencedJson
+// and writes the result to a file named "output_<input file name>". The file is written
+// next to the input file unless WithOutputDirectoryPath is given.
 func GenerateDereferencedJson(filePath string, options ...OutputDirectoryDataOption) error {
 
 	outputDirectoryData := OutputDirectoryData{
@@ -48,16 +49,8 @@ func GenerateDereferencedJson(filePath string, options ...OutputDirectoryDataOpt
 		option(outputDirectoryData)
 	}
 
-	jsonMap := make(map[string]interface{})
-
-	if err := parseJsonFile(filePath, &jsonMap); err != nil {
-		return err
-	}
-
-	referencedFiles := make([]string, 0)
-	referencedFiles = append(referencedFiles, filePath)
-
-	if err := resolveReferences(jsonMap, filepath.Dir(filePath), referencedFiles); err != nil {
+	jsonMap, err := dereferenceFile(filePath)
+	if err != nil {
 		return err
 	}
 
@@ -71,16 +64,61 @@ func GenerateDereferencedJson(filePath string, options ...OutputDirectoryDataOpt
 	return generateUpdatedJson(filepath.Base(filePath), outputDirectoryPath, jsonMap)
 }
 
+// dereferenceFile parses the JSON file at filePath and resolves all of its references
+func dereferenceFile(filePath string) (map[string]interface{}, error) {
+	jsonMap := make(map[string]interface{})
+
+	if err := parseJsonFile(filePath, &jsonMap); err != nil {
+		return nil, err
+	}
+
+	if err := resolveReferences(jsonMap, filepath.Dir(filePath), []string{filepath.Clean(filePath)}); err != nil {
+		return nil, err
+	}
+
+	return jsonMap, nil
+}
+
 func parseJsonFile(filePath string, jsonMap interface{}) error {
 	fileContent, err := os.ReadFile(filePath)
 	if err != nil {
 		return err
 	}
 
-	return json.Unmarshal(fileContent, jsonMap)
+	decoder := json.NewDecoder(bytes.NewReader(fileContent))
+	// Keep numbers as written, decoding them to float64 corrupts large integers
+	decoder.UseNumber()
+
+	if err := decoder.Decode(jsonMap); err != nil {
+		return fmt.Errorf("error parsing json file %s: %w", filePath, err)
+	}
+
+	// Unlike json.Unmarshal, the decoder stops after the first value
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("error parsing json file %s: unexpected data after top-level value", filePath)
+	}
+
+	return nil
 }
 
-// resolveReferences function resolves references to other JSON files
+// resolveNestedReferences resolves references in value if it is an object or an array
+func resolveNestedReferences(value interface{}, basePath string, referencedFiles []string) error {
+	switch typedValue := value.(type) {
+	case map[string]interface{}:
+		return resolveReferences(typedValue, basePath, referencedFiles)
+	case []interface{}:
+		for _, element := range typedValue {
+			if err := resolveNestedReferences(element, basePath, referencedFiles); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+// resolveReferences function resolves references to other JSON files.
+// referencedFiles is the chain of files leading to data, used to detect cycles.
 func resolveReferences(data interface{}, basePath string, referencedFiles []string) error {
 	dataMap, ok := data.(map[string]interface{})
 	if !ok {
@@ -96,17 +134,20 @@ func resolveReferences(data interface{}, basePath string, referencedFiles []stri
 
 		// File and key reference
 		refPath, pathExists := refValue["path"].(string)
-		refKey, keyExists := refValue["key"].(string)
 
 		if !pathExists {
 			return fmt.Errorf("$ref must have 'path' value, refvalue = %v", refValue)
 		}
 
+		refKeyData, keyExists := refValue["key"]
+		refKey, ok := refKeyData.(string)
+		if keyExists && !ok {
+			return fmt.Errorf("$ref 'key' must be a string, refvalue = %v", refValue)
+		}
+
 		refFilePath := filepath.Join(basePath, refPath)
-		if alreadyReferenced := slices.Contains(referencedFiles, refFilePath); alreadyReferenced {
+		if slices.Contains(referencedFiles, refFilePath) {
 			return fmt.Errorf("cyclic reference detected, referencedFiles = %v, duplicateFilePath = %s", referencedFiles, refFilePath)
-		} else {
-			referencedFiles = append(referencedFiles, refFilePath)
 		}
 
 		refFileData := make(map[string]interface{})
@@ -127,8 +168,10 @@ func resolveReferences(data interface{}, basePath string, referencedFiles []stri
 			referencedValue = refFileData
 		}
 
-		// Recursively resolve references in the referenced file
-		if err := resolveReferences(referencedValue, filepath.Dir(refFilePath), referencedFiles); err != nil {
+		// Recursively resolve references in the referenced file. The file is only added to the
+		// chain for the referenced value, other keys in the main data may reference it again.
+		refChain := append(slices.Clone(referencedFiles), refFilePath)
+		if err := resolveReferences(referencedValue, filepath.Dir(refFilePath), refChain); err != nil {
 			return err
 		}
 
@@ -146,11 +189,9 @@ func resolveReferences(data interface{}, basePath string, referencedFiles []stri
 
 	// Process other keys in the main data
 	for _, value := range dataMap {
-		if nestedMap, ok := value.(map[string]interface{}); ok {
-			// Recursively resolve references in nested maps
-			if err := resolveReferences(nestedMap, basePath, referencedFiles); err != nil {
-				return err
-			}
+		// Recursively resolve references in nested maps and arrays
+		if err := resolveNestedReferences(value, basePath, referencedFiles); err != nil {
+			return err
 		}
 	}
 
@@ -180,7 +221,7 @@ func resolveReferences(data interface{}, basePath string, referencedFiles []stri
 			return err
 		}
 
-		// Remove the $delet key from the main data
+		// Remove the $delete key from the main data
 		delete(dataMap, "$delete")
 	}
 
@@ -236,12 +277,7 @@ func add(data map[string]interface{}, addData interface{}) error {
 func remove(data map[string]interface{}, deleteData interface{}) error {
 
 	if deletableKeys, ok := deleteData.([]interface{}); ok {
-		// Delete the specified keys
-		for _, deletableKey := range deletableKeys {
-			delete(data, deletableKey.(string))
-		}
-
-		return nil
+		return removeKeys(data, deletableKeys)
 	}
 
 	deleteDataMap, ok := deleteData.(map[string]interface{})
@@ -261,12 +297,24 @@ func remove(data map[string]interface{}, deleteData interface{}) error {
 		} else if ok1 && !ok2 {
 			deletableKeys, ok := value.([]interface{})
 			if ok {
-				// Delete the specified keys
-				for _, deletableKey := range deletableKeys {
-					delete(dataMap, deletableKey.(string))
+				if err := removeKeys(dataMap, deletableKeys); err != nil {
+					return err
 				}
 			}
 		}
+	}
+
+	return nil
+}
+
+func removeKeys(data map[string]interface{}, deletableKeys []interface{}) error {
+	for _, deletableKey := range deletableKeys {
+		key, ok := deletableKey.(string)
+		if !ok {
+			return fmt.Errorf("invalid $delete value, keys must be strings, key = %v", deletableKey)
+		}
+
+		delete(data, key)
 	}
 
 	return nil
@@ -278,9 +326,13 @@ func generateUpdatedJson(fileName, outputPath string, data interface{}) error {
 		return err
 	}
 
-	outputFilePath := filepath.Join(outputPath, "output_", fileName)
+	if err = os.MkdirAll(outputPath, 0755); err != nil {
+		return fmt.Errorf("error creating output directory %s: %w", outputPath, err)
+	}
+
+	outputFilePath := filepath.Join(outputPath, "output_"+fileName)
 	if err = os.WriteFile(outputFilePath, updatedJson, 0644); err != nil {
-		return fmt.Errorf("error writing updated json to file %s with error %v", outputFilePath, err)
+		return fmt.Errorf("error writing updated json to file %s with error %w", outputFilePath, err)
 	}
 
 	return nil
